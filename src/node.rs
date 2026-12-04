@@ -1558,6 +1558,10 @@ pub async fn start(
             tracing::warn!("Could not sign keybind (node_id not a UUID?) — publishing key unsigned")
         }
     }
+    // E2E v3 (hybrid post-quantum): independent ML-KEM-768 key next to keypair.json, bound
+    // to this identity by keybind v2 and published on the REST heartbeat. Additive: on any
+    // failure (or SGL_E2E_V3=0) the node serves v1/v2 exactly as before.
+    crate::e2e_v3::init_node_kem(config_dir, &node_secret, &cfg.node_id, &node_enc_pubkey_bytes, KEY_VERSION);
 
     // Mac step 1 (2026-10-30): Secure Enclave identity key, made once and reported on every
     // heartbeat. Record-only: None on any machine without an enclave, or on any failure, and
@@ -2651,15 +2655,19 @@ async fn process_job(
     // If the prompt is sealed (E2E), decrypt it with the node's X25519 key and
     // remember the caller's response key so we can seal the reply back.
     let mut response_pubkey: Option<[u8; 32]> = None;
+    // E2E v3 only: the caller's ML-KEM-768 reply key. The reply is sealed in the version
+    // the caller used, never lower.
+    let mut response_kem: Option<Vec<u8>> = None;
     let mut enc_version = crate::encryption::EncVersion::V1;
     let mut effective_job = job.clone();
     if let Some(payload) = &job.input_payload {
-        match crate::encryption::unseal_input(payload, node_secret) {
-            Ok((inner, resp, version)) => {
-                response_pubkey = resp;
-                enc_version = version;
-                if resp.is_some() {
-                    effective_job.input_payload = Some(inner);
+        match crate::encryption::unseal_input_full(payload, node_secret) {
+            Ok(u) => {
+                response_pubkey = u.response_pub;
+                response_kem = u.response_kem;
+                enc_version = u.version;
+                if u.response_pub.is_some() {
+                    effective_job.input_payload = Some(u.inner);
                 }
             }
             Err(e) => {
@@ -2773,6 +2781,14 @@ async fn process_job(
         .and_then(|p| p.get("stream"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    // E2E v3 has no stream protocol yet (the orchestrator never sets the dispatch marker
+    // for v3). If a relay sets it anyway, fail closed instead of streaming under v2 keys.
+    if dispatch_stream && enc_version == crate::encryption::EncVersion::V3 {
+        let _ = client
+            .fail_job(&job.id, "e2e v3 streaming is not supported by this node version")
+            .await;
+        return;
+    }
     if streaming_enabled
         && dispatch_stream
         && sealed_stream
@@ -2827,16 +2843,30 @@ async fn process_job(
                 // ── E2E: seal the result to the caller's response key ──
                 let result_bytes = output.to_string();
                 let usage = output.get("usage").cloned();
-                // Reply in the SAME version the caller used (v2 = HKDF + AAD).
-                let sealed = if enc_version == crate::encryption::EncVersion::V2 {
-                    crate::encryption::encrypt_for_recipient_v2(&resp_pub, result_bytes.as_bytes())
-                } else {
-                    crate::encryption::encrypt_for_recipient(&resp_pub, result_bytes.as_bytes())
+                // Reply in the SAME version the caller used (v3 = hybrid PQ, v2 = HKDF + AAD).
+                let mut kem_ciphertext: Option<Vec<u8>> = None;
+                let sealed = match (enc_version, response_kem.as_deref()) {
+                    (crate::encryption::EncVersion::V3, Some(resp_kem)) => {
+                        crate::e2e_v3::seal_output(&resp_pub, resp_kem, result_bytes.as_bytes())
+                            .map(|(s, eph, ct)| {
+                                kem_ciphertext = Some(ct);
+                                (s, eph)
+                            })
+                    }
+                    (crate::encryption::EncVersion::V3, None) => {
+                        Err("e2e v3 reply key missing".to_string())
+                    }
+                    (crate::encryption::EncVersion::V2, _) => {
+                        crate::encryption::encrypt_for_recipient_v2(&resp_pub, result_bytes.as_bytes())
+                    }
+                    (crate::encryption::EncVersion::V1, _) => {
+                        crate::encryption::encrypt_for_recipient(&resp_pub, result_bytes.as_bytes())
+                    }
                 };
-                let algo = if enc_version == crate::encryption::EncVersion::V2 {
-                    crate::encryption::ALGO_V2
-                } else {
-                    "x25519-xchacha20poly1305"
+                let algo = match enc_version {
+                    crate::encryption::EncVersion::V3 => crate::e2e_v3::ALGO_V3,
+                    crate::encryption::EncVersion::V2 => crate::encryption::ALGO_V2,
+                    crate::encryption::EncVersion::V1 => "x25519-xchacha20poly1305",
                 };
                 match sealed {
                     Ok((sealed, ephemeral_pub)) => {
@@ -2859,12 +2889,17 @@ async fn process_job(
                             &job.id,
                             ciphertext_b64.as_bytes(),
                         );
-                        let sealed_result = serde_json::json!({
+                        let mut sealed_result = serde_json::json!({
                             "ciphertext": ciphertext_b64,
                             "encoding": "base64",
                             "ephemeral_public_key": bs58::encode(ephemeral_pub).into_string(),
                             "algorithm": algo,
                         });
+                        if let Some(ct) = &kem_ciphertext {
+                            sealed_result["kem_ciphertext"] = serde_json::Value::String(
+                                base64::engine::general_purpose::STANDARD.encode(ct),
+                            );
+                        }
                         if let Err(e) = client
                             .complete_job_sealed(&job.id, sealed_result, usage, Some(env_sig))
                             .await

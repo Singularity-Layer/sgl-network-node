@@ -1,5 +1,6 @@
 mod config;
 mod crypto;
+mod e2e_v3;
 mod eg2;
 #[cfg(feature = "inprocess")]
 mod embed;

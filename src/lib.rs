@@ -15,6 +15,10 @@ pub mod embed;
 pub mod embed_catalog;
 // Exposed for examples/seal_b64_check.rs (cross-language sealed-encoding proof).
 pub mod encryption;
+// E2E v3 (hybrid X25519 + ML-KEM-768); encryption.rs negotiates it. Its key file helpers
+// live in crypto.rs.
+pub mod crypto;
+pub mod e2e_v3;
 pub mod inference;
 // Engine installer — inference.rs drives the crash-loop auto-swap through it.
 #[cfg(feature = "inprocess")]

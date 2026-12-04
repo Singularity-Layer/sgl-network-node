@@ -29,6 +29,9 @@ x25519-dalek = { version = "2", features = ["static_secrets"] }
 chacha20poly1305 = "0.10"
 sha2 = "0.10"
 hkdf = "0.12"
+# E2E v3 hybrid post-quantum KEM (FIPS 203 ML-KEM-768), RustCrypto, pure Rust. Exact pin:
+# the v3 wire format is tested byte-for-byte against the orchestrator (test-vectors).
+ml-kem = { version = "=0.3.4", features = ["zeroize"] }
 hex = "0.4"
 # Streamed upload body for Grid video artifacts (already in the tree via reqwest).
 bytes = "1"
