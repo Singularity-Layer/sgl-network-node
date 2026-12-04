@@ -189,10 +189,11 @@ impl NodeKem {
     pub fn load_or_create(path: &Path) -> Result<Self, String> {
         if path.exists() {
             crate::crypto::check_file_permissions(path)?;
-            let raw = std::fs::read_to_string(path)
-                .map_err(|e| format!("read {}: {e}", path.display()))?;
-            let v: serde_json::Value =
-                serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))?;
+            let mut raw =
+                std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+            let parsed = serde_json::from_slice::<serde_json::Value>(&raw);
+            raw.fill(0);
+            let v = parsed.map_err(|e| format!("parse {}: {e}", path.display()))?;
             if v.get("version").and_then(|x| x.as_u64()) != Some(1)
                 || v.get("alg").and_then(|x| x.as_str()) != Some("ml-kem-768")
             {
@@ -215,19 +216,50 @@ impl NodeKem {
         }
         let mut seed = [0u8; MLKEM768_SEED_BYTES];
         OsRng.fill_bytes(&mut seed);
-        let body =
+        let mut body =
             serde_json::json!({ "version": 1, "alg": "ml-kem-768", "seed_b64": b64_encode(&seed) })
-                .to_string();
-        if let Some(parent) = path.parent() {
-            crate::crypto::create_secure_dir(parent)?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        crate::crypto::write_secure_file(&tmp, body.as_bytes())?;
-        std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+                .to_string()
+                .into_bytes();
         let kem = Self::from_seed(&seed);
         seed.iter_mut().for_each(|b| *b = 0);
+        let written = write_new_key_file(path, &body);
+        body.fill(0);
+        written?;
         Ok(kem)
     }
+}
+
+/// Create the key file atomically: a fresh, exclusively-created temp file (0600 on unix),
+/// fsync, then rename over the final path. A crash leaves either no key file or a complete one.
+fn write_new_key_file(path: &Path, body: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        crate::crypto::create_secure_dir(parent)?;
+    }
+    let mut suffix = [0u8; 8];
+    OsRng.fill_bytes(&mut suffix);
+    let tmp = path.with_extension(format!("json.{}.tmp", hex::encode(suffix)));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let result = (|| {
+        let mut f = opts
+            .open(&tmp)
+            .map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        f.write_all(body)
+            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("fsync {}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 static NODE_KEM: OnceLock<NodeKem> = OnceLock::new();
