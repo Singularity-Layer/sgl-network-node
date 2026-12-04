@@ -114,6 +114,12 @@ struct HeartbeatRequest {
     encryption_public_key_signature: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     key_version: Option<u32>,
+    // E2E v3: ML-KEM-768 public key (base64) + keybind v2 signature. Absent on nodes
+    // without the key (or SGL_E2E_V3=0), which the orchestrator reads as "v2 only".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    encryption_kem_public_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    encryption_kem_key_signature: Option<String>,
     // Feature capabilities the orchestrator uses for routing (e.g. only route
     // streaming requests to nodes that advertise `streaming: true`).
     capabilities: NodeCapabilities,
@@ -637,6 +643,13 @@ impl OrchestratorClient {
             encryption_public_key: encryption_public_key.map(|s| s.to_string()),
             encryption_public_key_signature: encryption_public_key_signature.map(|s| s.to_string()),
             key_version,
+            // Only alongside the X25519 key it is bound to.
+            encryption_kem_public_key: encryption_public_key
+                .and(crate::e2e_v3::published())
+                .map(|p| p.0.clone()),
+            encryption_kem_key_signature: encryption_public_key
+                .and(crate::e2e_v3::published())
+                .map(|p| p.1.clone()),
             capabilities: if engine == Some("embedding-worker") {
                 eg2_capabilities(embedding)
             } else if engine == Some("stt-worker") {
@@ -1274,6 +1287,8 @@ mod heartbeat_wire_tests {
             encryption_public_key: None,
             encryption_public_key_signature: None,
             key_version: None,
+            encryption_kem_public_key: None,
+            encryption_kem_key_signature: None,
             capabilities: NodeCapabilities {
                 embedding: None,
                 stt: None,

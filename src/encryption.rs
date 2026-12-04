@@ -40,6 +40,17 @@ const HKDF_INFO_OUTPUT: &[u8] = b"sgl-e2e-v2-output";
 pub enum EncVersion {
     V1,
     V2,
+    /// Hybrid post-quantum (X25519 + ML-KEM-768), see `crate::e2e_v3`.
+    V3,
+}
+
+/// A decrypted job payload plus everything needed to seal the reply in the same version.
+pub struct Unsealed {
+    pub inner: serde_json::Value,
+    pub response_pub: Option<[u8; 32]>,
+    /// v3 only: the caller's ML-KEM-768 reply key (validated, 1184 bytes).
+    pub response_kem: Option<Vec<u8>>,
+    pub version: EncVersion,
 }
 
 /// v2 key derivation: HKDF-SHA256 over the raw X25519 shared secret with a
@@ -98,9 +109,25 @@ pub fn unseal_input(
     payload: &serde_json::Value,
     node_ed25519_secret: &[u8; 32],
 ) -> Result<(serde_json::Value, Option<[u8; 32]>, EncVersion), String> {
+    unseal_input_full(payload, node_ed25519_secret).map(|u| (u.inner, u.response_pub, u.version))
+}
+
+/// `unseal_input` plus the v3 reply KEM key. Accepts v1 (legacy), v2 and v3 (hybrid PQ,
+/// generic lane only: every media/multimodal lane below still requires exactly v2).
+pub fn unseal_input_full(
+    payload: &serde_json::Value,
+    node_ed25519_secret: &[u8; 32],
+) -> Result<Unsealed, String> {
     let enc = match payload.get("enc") {
         Some(e) if e.is_object() => e,
-        _ => return Ok((payload.clone(), None, EncVersion::V1)),
+        _ => {
+            return Ok(Unsealed {
+                inner: payload.clone(),
+                response_pub: None,
+                response_kem: None,
+                version: EncVersion::V1,
+            })
+        }
     };
 
     let ciphertext_b58 = enc
@@ -229,10 +256,44 @@ pub fn unseal_input(
 
     let kp = EncryptionKeypair::from_ed25519_seed(node_ed25519_secret);
 
-    // Fail-closed algorithm negotiation: v2 (preferred), explicit/absent v1 (legacy,
+    // Fail-closed algorithm negotiation: v3 (hybrid PQ), v2, explicit/absent v1 (legacy,
     // accepted during rollout), and ANYTHING ELSE is rejected rather than silently
     // downgraded to v1.
+    let mut response_kem: Option<Vec<u8>> = None;
     let (plaintext, version) = match enc.get("algorithm").and_then(|v| v.as_str()) {
+        Some(a) if a == crate::e2e_v3::ALGO_V3 => {
+            // Never on a media/multimodal lane (they require exactly v2 above), always base64.
+            if multimodal || transcription || speech || image {
+                return Err("e2e v3 is not supported on this lane".into());
+            }
+            if enc.get("encoding").and_then(|v| v.as_str()) != Some("base64") {
+                return Err("e2e v3 requires base64 encoding".into());
+            }
+            let kem = crate::e2e_v3::node_kem().ok_or("this node has no ML-KEM key (e2e v3 unavailable)")?;
+            let kem_ct = enc
+                .get("kem_ciphertext")
+                .and_then(|v| v.as_str())
+                .ok_or("enc.kem_ciphertext missing")?;
+            let resp_kem = enc
+                .get("client_response_kem_pubkey")
+                .and_then(|v| v.as_str())
+                .ok_or("enc.client_response_kem_pubkey missing")?;
+            let (pt, resp_kem_bytes) = crate::e2e_v3::open_input(
+                &kp.secret,
+                kem,
+                &crate::e2e_v3::InputV3 {
+                    node_x_b58: &kp.public_key_bs58(),
+                    eph_b58: ephemeral_b58,
+                    eph: ephemeral,
+                    kem_ct_b64: kem_ct,
+                    resp_b58: response_b58,
+                    resp_kem_b64: resp_kem,
+                    ciphertext: &ciphertext,
+                },
+            )?;
+            response_kem = Some(resp_kem_bytes);
+            (pt, EncVersion::V3)
+        }
         Some(a) if a == ALGO_V2 => {
             let aad = aad_input(&kp.public_key_bs58(), ephemeral_b58, response_b58);
             (
@@ -263,7 +324,12 @@ pub fn unseal_input(
     if image && inner.get("protocol").and_then(|v| v.as_str()) != Some(crate::image::PROTOCOL) {
         return Err("sealed image protocol mismatch".into());
     }
-    Ok((inner, Some(response_pub), version))
+    Ok(Unsealed {
+        inner,
+        response_pub: Some(response_pub),
+        response_kem,
+        version,
+    })
 }
 
 pub struct EncryptionKeypair {

@@ -216,6 +216,38 @@ pub fn sign_keybind_v1(
     Some(bs58::encode(sk.sign(&blob).to_bytes()).into_string())
 }
 
+/// E2E v3 — keybind v2: binds the node's ML-KEM-768 encapsulation key (and its X25519
+/// key) to its ed25519 identity, so a client can verify both E2E keys before sealing
+/// and a relay cannot substitute its own KEM key. Verified by the orchestrator
+/// (`verifyKeybindV2Signature`, lib/attestation.ts) and relayed to clients.
+///
+/// Blob = b"SGL-NODE-KEYBIND-v2" || 0x00 || node_id(16) || ed25519_pub(32)
+///        || x25519_pub(32) || SHA256(mlkem768_pub)(32) || key_version(u32 LE)
+pub fn sign_keybind_v2(
+    secret: &[u8; 32],
+    node_id: &str,
+    x25519_pub: &[u8; 32],
+    mlkem768_pub: &[u8],
+    key_version: u32,
+) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    if mlkem768_pub.len() != 1184 {
+        return None;
+    }
+    let node_id_bytes = uuid_to_bytes(node_id)?;
+    let sk = SigningKey::from_bytes(secret);
+    let ed25519_pub = sk.verifying_key().to_bytes();
+    let mut blob = Vec::with_capacity(19 + 1 + 16 + 32 + 32 + 32 + 4);
+    blob.extend_from_slice(b"SGL-NODE-KEYBIND-v2");
+    blob.push(0x00);
+    blob.extend_from_slice(&node_id_bytes);
+    blob.extend_from_slice(&ed25519_pub);
+    blob.extend_from_slice(x25519_pub);
+    blob.extend_from_slice(&Sha256::digest(mlkem768_pub));
+    blob.extend_from_slice(&key_version.to_le_bytes());
+    Some(bs58::encode(sk.sign(&blob).to_bytes()).into_string())
+}
+
 /// Mac step 1 (2026-10-30): the canonical "sebind" blob tying the node's Secure Enclave
 /// P-256 key to its ed25519 identity. BOTH keys sign the same blob: ed25519 says "this enclave
 /// key is mine", the enclave signature proves the node holds that enclave key.
@@ -241,6 +273,7 @@ pub fn sebind_v1(secret: &[u8; 32], node_id: &str, se_pub: &[u8]) -> Option<(Vec
 }
 
 /// Parse a UUID string (dashed or not) into its 16 raw bytes.
+#[allow(clippy::needless_range_loop)] // now also compiled into the lib (e2e_v3)
 fn uuid_to_bytes(s: &str) -> Option<[u8; 16]> {
     let hex: String = s.chars().filter(|c| *c != '-').collect();
     if hex.len() != 32 {
