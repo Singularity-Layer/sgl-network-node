@@ -1573,7 +1573,12 @@ pub async fn start(
                 }
                 InferenceEngine::create(eng_config, crate::inference::EngineMode::Server).await?
             }
-            Err(err) if linux_cpu_server_default && !gguf_systemone => {
+            Err(err)
+                if linux_cpu_server_default
+                    && !gguf_systemone
+                    && cfg!(feature = "inprocess")
+                    && (mmproj_path.is_none() || cfg!(feature = "vision")) =>
+            {
                 tracing::warn!(
                     "Server engine failed to start {name} ({err}): retrying with the in-process \
                      engine (slower on CPU, but serving)"

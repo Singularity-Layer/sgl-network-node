@@ -878,6 +878,9 @@ impl ServerEngine {
                 args.push("-ngl");
                 args.push(&gpu_layers_str);
             }
+            // No key here (the System One proxy calls /v1/systemone directly), but /slots
+            // and the web UI still go.
+            args.extend_from_slice(LOOPBACK_HARDENING_ARGS);
             return self.spawn_server(&llama_server, &args).await;
         }
         let mut args: Vec<&str> = vec![
