@@ -418,7 +418,7 @@ pub struct AttestationResponse {
     pub status: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct NodeStatusResponse {
     pub status: String,
