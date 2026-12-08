@@ -19,6 +19,7 @@ mod runtime_hardening;
 mod se_identity;
 mod service;
 mod setup;
+mod status;
 mod stream_relay;
 mod streamseal;
 mod stt;
@@ -222,7 +223,11 @@ enum Commands {
     },
 
     /// Show node status, hardware capabilities, and orchestrator info
-    Status,
+    Status {
+        /// Output machine-readable JSON instead of human-formatted text
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Show version and this binary's sha256 fingerprint (the value the
     /// orchestrator allowlists). Use to confirm you're running an approved build.
@@ -677,8 +682,8 @@ async fn main() {
                 std::process::exit(1);
             }
         }
-        Commands::Status => {
-            if let Err(e) = node::status(&config_dir, &cli.orchestrator_url).await {
+        Commands::Status { json } => {
+            if let Err(e) = node::status(&config_dir, &cli.orchestrator_url, json).await {
                 tracing::error!("Status check failed: {e}");
                 std::process::exit(1);
             }
@@ -865,5 +870,19 @@ async fn main() {
                 std::process::exit(1);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_status_with_and_without_json_flag() {
+        let plain = Cli::try_parse_from(["sgl", "status"]).expect("sgl status");
+        assert!(matches!(plain.command, Commands::Status { json: false }));
+
+        let json = Cli::try_parse_from(["sgl", "status", "--json"]).expect("sgl status --json");
+        assert!(matches!(json.command, Commands::Status { json: true }));
     }
 }

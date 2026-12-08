@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+pub use crate::status::status;
+
 /// Unix-ms now (for the inference-progress watchdog).
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -2323,46 +2325,6 @@ pub async fn start(
 
         tokio::time::sleep(std::time::Duration::from_secs(rc.heartbeat_interval)).await;
     }
-}
-
-pub async fn status(config_dir: &Path, orchestrator_url: &str) -> Result<(), String> {
-    let cfg = config::load_config(config_dir)?;
-    let keypair = NodeKeypair::load(&config::keypair_path(config_dir))?;
-
-    println!("=== SGL Node Status ===");
-    println!("Node ID:    {}", cfg.node_id);
-    println!("Wallet:     {}", cfg.wallet_address);
-    println!("TEE type:   {}", cfg.tee_type);
-    println!("Public key: {}", keypair.public_key_bs58());
-    println!("Config:     {}", config::config_path(config_dir).display());
-    println!();
-
-    let caps = tee::detect();
-    tee::print_capabilities(&caps);
-    println!();
-
-    let client = OrchestratorClient::new(orchestrator_url, Some(cfg.auth_token.clone()));
-    match client.get_node_status(&cfg.node_id).await {
-        Ok(info) => {
-            println!("--- Orchestrator ---");
-            println!("Status:       {}", info.status);
-            println!("Attested:     {}", info.attestation_verified);
-            if let Some(score) = info.reputation_score {
-                println!("Reputation:   {:.1}", score);
-            }
-            if let Some(completed) = info.jobs_completed {
-                println!("Jobs done:    {completed}");
-            }
-            if let Some(failed) = info.jobs_failed {
-                println!("Jobs failed:  {failed}");
-            }
-        }
-        Err(e) => {
-            println!("Could not reach orchestrator: {e}");
-        }
-    }
-
-    Ok(())
 }
 
 /// Toggle off-grid (maintenance) mode. Off-grid removes the node from job
