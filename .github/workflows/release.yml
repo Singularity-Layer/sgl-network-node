@@ -48,8 +48,8 @@ jobs:
         include:
           # macOS = every live grid node. Build with in-process inference (v1.5.0)
           # + Metal so SGL_ENGINE=inprocess works out of the box (vendors llama.cpp
-          # via cmake, preinstalled on macos-14 runners).
-          - os: macos-14
+          # via cmake, preinstalled on macos-15 runners; macos-14 was retired).
+          - os: macos-15
             target: aarch64-apple-darwin
             asset: sgl-darwin-arm64
             features: "inprocess,metal,vision"
@@ -106,6 +106,44 @@ jobs:
           else
             cargo build --release --target ${{ matrix.target }}
           fi
+
+      # macOS: Developer ID sign (hardened runtime, same identifier as the hand-signed v1.14.0)
+      # and notarize. Fail closed: with no signing secrets there is NO macOS asset, never an
+      # unsigned one. Same certificate import as sgl-node-desktop's release.yml.
+      - name: Sign + notarize (macOS)
+        if: runner.os == 'macOS'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          for v in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            test -n "${!v:-}" || { echo "missing secret $v: refusing to ship an unsigned macOS node" >&2; exit 1; }
+          done
+          KC="$RUNNER_TEMP/sgl-sign.keychain-db"
+          PW="$(uuidgen)"
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/sgl-cert.p12"
+          security create-keychain -p "$PW" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$PW" "$KC"
+          security import "$RUNNER_TEMP/sgl-cert.p12" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KC"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$PW" "$KC" >/dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          rm -f "$RUNNER_TEMP/sgl-cert.p12"
+          BIN="target/${{ matrix.target }}/release/sgl"
+          codesign --force --options runtime --timestamp --keychain "$KC" \
+            --identifier cc.x402compute.node.sgl --sign "$APPLE_SIGNING_IDENTITY" "$BIN"
+          codesign --verify --strict --verbose=2 "$BIN"
+          ditto -c -k --keepParent "$BIN" "$RUNNER_TEMP/sgl-notarize.zip"
+          OUT="$(xcrun notarytool submit "$RUNNER_TEMP/sgl-notarize.zip" \
+            --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait)"
+          echo "$OUT" | grep -E "^\s*(id|status):"
+          echo "$OUT" | grep -q -E "^\s*status: Accepted" || { echo "notarization not accepted" >&2; exit 1; }
+          security delete-keychain "$KC"
 
       - name: Package + checksum
         run: |
@@ -231,7 +269,7 @@ jobs:
 
   package-whisper:
     name: package reviewed Whisper STT (macOS arm64)
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
