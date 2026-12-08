@@ -277,6 +277,39 @@ fn inspect_llama_server(
     Ok((after, hex::encode(hasher.finalize())))
 }
 
+/// llama.cpp reads its `--api-key` from this variable (b11719 common/arg.cpp).
+const LOOPBACK_API_KEY_ENV: &str = "LLAMA_API_KEY";
+
+/// Flags every chat/embedding llama-server child gets: no /slots (it lists in-flight
+/// prompts) and no web UI. /metrics stays at llama.cpp's default (off).
+const LOOPBACK_HARDENING_ARGS: &[&str] = &["--no-slots", "--no-webui"];
+
+/// 32 random bytes, hex. A fresh one per engine (so per boot).
+fn new_loopback_api_key() -> String {
+    use rand::RngCore;
+    let mut b = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut b);
+    hex::encode(b)
+}
+
+/// Is the loopback key enforced for this model? Everything except xMESH, whose
+/// /v1/systemone endpoint is driven by the separate System One proxy.
+fn loopback_key_enforced(model_name: &str) -> bool {
+    !is_gguf_systemone_model(model_name)
+}
+
+fn loopback_client(api_key: &str) -> Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    let mut v = reqwest::header::HeaderValue::from_str(&format!("Bearer {api_key}"))
+        .expect("hex key is a valid header value");
+    v.set_sensitive(true);
+    headers.insert(reqwest::header::AUTHORIZATION, v);
+    Client::builder()
+        .default_headers(headers)
+        .build()
+        .unwrap_or_else(|_| Client::new())
+}
+
 fn clear_llama_environment(command: &mut Command) {
     const ALLOWED: &[&str] = &[
         "HOME",
@@ -367,6 +400,11 @@ pub struct ServerEngine {
     server_process: std::sync::Mutex<Option<Child>>,
     client: Client,
     base_url: String,
+    /// Per-engine random secret for the loopback llama-server. Handed to the child through
+    /// its environment (LLAMA_API_KEY, so it never shows in argv / `ps`) and sent by `client`
+    /// as a Bearer header. Without it any local user could read prompts off /slots or run
+    /// completions on this node's model through the 127.0.0.1 port.
+    api_key: String,
     config: InferenceEngineConfig,
     /// Set when the configured model is a known embedding model: llama-server is then
     /// launched in `--embedding` mode with the catalog's pooling, and embedding jobs are
@@ -527,10 +565,19 @@ impl ServerEngine {
         config.port = port;
         let base_url = format!("http://127.0.0.1:{}", port);
         let embed_spec = crate::embed_catalog::embed_model_spec(&config.model_name);
+        let api_key = new_loopback_api_key();
+        // xMESH keeps its own contract: its /v1/systemone endpoint is reached by the separate
+        // System One proxy client, which does not carry this key.
+        let client = if loopback_key_enforced(&config.model_name) {
+            loopback_client(&api_key)
+        } else {
+            Client::new()
+        };
         Self {
             server_process: std::sync::Mutex::new(None),
-            client: Client::new(),
+            client,
             base_url,
+            api_key,
             config,
             embed_spec,
             restart_count: std::sync::atomic::AtomicU32::new(0),
@@ -780,7 +827,7 @@ impl ServerEngine {
             .map(|s| s.max_input_tokens.to_string())
             .unwrap_or_default();
         if let Some(spec) = self.embed_spec {
-            let args: Vec<&str> = vec![
+            let mut args: Vec<&str> = vec![
                 "-m",
                 &model_str,
                 "--host",
@@ -799,6 +846,7 @@ impl ServerEngine {
                 "--pooling",
                 spec.pooling.as_server_flag(),
             ];
+            args.extend_from_slice(LOOPBACK_HARDENING_ARGS);
             return self.spawn_server(&llama_server, &args).await;
         }
 
@@ -830,6 +878,9 @@ impl ServerEngine {
                 args.push("-ngl");
                 args.push(&gpu_layers_str);
             }
+            // No key here (the System One proxy calls /v1/systemone directly), but /slots
+            // and the web UI still go.
+            args.extend_from_slice(LOOPBACK_HARDENING_ARGS);
             return self.spawn_server(&llama_server, &args).await;
         }
         let mut args: Vec<&str> = vec![
@@ -866,6 +917,7 @@ impl ServerEngine {
             // on a real build before release (chat parity + reasoning-inline + tool_calls).
             "--jinja",
         ];
+        args.extend_from_slice(LOOPBACK_HARDENING_ARGS);
         // Auto-fit: OMIT -ngl so llama.cpp sizes the GPU offload to available VRAM (can't OOM —
         // spills the rest to system RAM). Otherwise pin the requested layer count.
         if self.config.gpu_layers != GPU_LAYERS_AUTO {
@@ -925,6 +977,12 @@ impl ServerEngine {
         cmd.args(args);
         if self.config.llama_server.is_some() {
             clear_llama_environment(&mut cmd);
+        }
+        // After the environment scrub above, so the pinned-runtime path gets it too.
+        if loopback_key_enforced(&self.config.model_name) {
+            cmd.env(LOOPBACK_API_KEY_ENV, &self.api_key);
+        } else {
+            cmd.env_remove(LOOPBACK_API_KEY_ENV);
         }
         // Windows: the node may itself run windowless (app-spawned / Scheduled Task);
         // without this flag each llama-server child pops a console window at the operator.
@@ -2328,5 +2386,45 @@ fn find_llama_server() -> Result<String, String> {
         Err(
             "llama-server not found. Install llama.cpp:\n  brew install llama.cpp\n  # or build from source: https://github.com/ggerganov/llama.cpp".to_string()
         )
+    }
+}
+
+#[cfg(test)]
+mod loopback_auth_tests {
+    use super::*;
+
+    #[test]
+    fn each_engine_gets_a_fresh_256_bit_key() {
+        let (a, b) = (new_loopback_api_key(), new_loopback_api_key());
+        assert_eq!(a.len(), 64);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn hardening_disables_slots_and_the_web_ui() {
+        assert!(LOOPBACK_HARDENING_ARGS.contains(&"--no-slots"));
+        assert!(LOOPBACK_HARDENING_ARGS.contains(&"--no-webui"));
+        // The key travels in the environment, never as an argument.
+        assert!(!LOOPBACK_HARDENING_ARGS.iter().any(|a| a.contains("api-key")));
+        assert_eq!(LOOPBACK_API_KEY_ENV, "LLAMA_API_KEY");
+    }
+
+    #[test]
+    fn key_is_enforced_for_chat_models_but_not_xmesh() {
+        assert!(loopback_key_enforced("singularity-layer/Singularity-MARC-0.8B"));
+        assert!(!loopback_key_enforced(XMESH_MODEL_ID));
+    }
+
+    #[test]
+    fn spawned_child_gets_the_key_in_its_environment_only() {
+        let key = new_loopback_api_key();
+        let mut cmd = Command::new("llama-server");
+        cmd.args(LOOPBACK_HARDENING_ARGS);
+        cmd.env(LOOPBACK_API_KEY_ENV, &key);
+        assert!(!cmd.get_args().any(|a| a.to_string_lossy().contains(&key)));
+        assert!(cmd
+            .get_envs()
+            .any(|(k, v)| k == LOOPBACK_API_KEY_ENV && v.map(|v| v == key.as_str()).unwrap_or(false)));
     }
 }

@@ -53,11 +53,10 @@ jobs:
             target: aarch64-apple-darwin
             asset: sgl-darwin-arm64
             features: "inprocess,metal,vision"
-          # Linux ships the in-process engine COMPILED IN but NOT as the default (see the
-          # engine selection in node.rs). Compiling in CI does not prove runtime behaviour on
-          # real hardware, and flipping the default blind would move every Linux node onto an
-          # untested inference path at once. Operators opt in with SGL_ENGINE=inprocess; the
-          # default flips once it is validated on a real Linux node.
+          # Linux ships the in-process engine compiled in. Default engine (default_engine_mode()
+          # in node.rs): the GPU assets run in-process; the CPU assets run the pinned
+          # llama-server, because this build compiles llama.cpp for baseline x86-64 (no AVX2)
+          # and in-process was ~15x slower on CPU. SGL_ENGINE overrides either way.
           # TWO Linux artifacts per arch, because one binary cannot serve both. Linking the
           # Vulkan backend hard-links libvulkan.so.1, and the binary then will not START on a
           # host without the Vulkan runtime ("error while loading shared libraries") - so a
