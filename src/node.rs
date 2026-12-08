@@ -1169,9 +1169,25 @@ fn default_engine_mode() -> crate::inference::EngineMode {
     }
 }
 
+/// Hardware-confidential tiers (attestation can route Confidential-tier work here).
+fn is_confidential_tee(tee_type: &str) -> bool {
+    matches!(tee_type, "intel_tdx" | "amd_sev" | "nvidia_cc" | "apple_se")
+}
+
+/// The default engine for this node. A confidential node keeps the in-process engine even
+/// on a Linux CPU build, so decrypted Confidential-tier prompts never leave the node
+/// process; the orchestrator routes by attestation, not by engine.
+fn default_engine_for_tee(tee_type: &str) -> crate::inference::EngineMode {
+    if cfg!(feature = "inprocess") && is_confidential_tee(tee_type) {
+        crate::inference::EngineMode::InProcess
+    } else {
+        default_engine_mode()
+    }
+}
+
 #[cfg(test)]
 mod default_engine_tests {
-    use super::{default_engine_mode, LINUX_CPU_BUILD};
+    use super::{default_engine_for_tee, default_engine_mode, LINUX_CPU_BUILD};
     use crate::inference::EngineMode;
 
     #[test]
@@ -1185,6 +1201,19 @@ mod default_engine_tests {
             assert_eq!(m, EngineMode::InProcess);
         } else if cfg!(all(feature = "inprocess", target_os = "linux", feature = "vulkan")) {
             assert_eq!(m, EngineMode::InProcess);
+        }
+    }
+
+    #[test]
+    fn confidential_nodes_always_keep_the_in_process_engine() {
+        if cfg!(feature = "inprocess") {
+            for t in ["intel_tdx", "amd_sev", "nvidia_cc", "apple_se"] {
+                assert_eq!(default_engine_for_tee(t), EngineMode::InProcess, "{t}");
+            }
+        }
+        // Standard-tier claims follow the platform default.
+        for t in ["linux_se", "none"] {
+            assert_eq!(default_engine_for_tee(t), default_engine_mode(), "{t}");
         }
     }
 }
@@ -1373,7 +1402,7 @@ pub async fn start(
             .unwrap_or(false);
         let engine_mode = match std::env::var("SGL_ENGINE").ok().as_deref() {
             Some(s) if !s.is_empty() => crate::inference::EngineMode::parse(s)?,
-            _ => default_engine_mode(),
+            _ => default_engine_for_tee(&cfg.tee_type),
         };
         // xMESH uses llama.cpp's native /v1/systemone server endpoint. The embedded
         // llama-cpp crate does not expose the decision batch API yet, so this model
