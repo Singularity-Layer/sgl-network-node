@@ -1,7 +1,9 @@
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+pub use crate::shutdown::set_off_grid;
 
 /// Unix-ms now (for the inference-progress watchdog).
 fn now_ms() -> u64 {
@@ -650,7 +652,12 @@ fn maybe_spawn_job(
     completions: Arc<AtomicU64>,
     empty_health: Arc<EmptyHealth>,
     telemetry: Arc<crate::telemetry::Telemetry>,
+    draining: Arc<AtomicBool>,
 ) {
+    if draining.load(Ordering::Relaxed) {
+        tracing::debug!("node shutting down — deferring job {}", job.id);
+        return;
+    }
     // Empty-suspect quarantine: while the heartbeat loop is canary-probing (or a
     // canary-confirmed-dead engine is parked), refuse new work so no request hits a suspect
     // engine during the probe/restart window. Not marked seen → the orchestrator re-routes it.
@@ -1707,13 +1714,15 @@ pub async fn start(
     let systemone_sidecar = systemone_sidecar_url.map(Arc::new);
     // Additive heartbeat telemetry (telemetry.rs), fed by both dispatch paths.
     let telemetry = Arc::new(crate::telemetry::Telemetry::new());
+    let mut shutdown = crate::shutdown::Shutdown::new();
+    let draining = shutdown.flag();
 
     // ── WebSocket push-dispatch (additive fast-path) ──────────────────
     // Connects to the orchestrator and processes jobs the instant they're pushed,
     // removing the heartbeat pickup delay. If the socket is down the REST loop
     // below keeps serving (fallback). Jobs are de-duplicated by id across both.
     let ws_state = Arc::new(crate::ws::WsState::new());
-    {
+    let ws_handle = {
         let base = orchestrator_url.to_string();
         let node_id = cfg.node_id.clone();
         let client_ws = Arc::clone(&client);
@@ -1731,6 +1740,7 @@ pub async fn start(
         let co = Arc::clone(&completions);
         let eh = Arc::clone(&empty_health);
         let tm = Arc::clone(&telemetry);
+        let dr = Arc::clone(&draining);
         let st = Arc::clone(&ws_state);
         let cfg_tok = cfg.clone();
         let config_dir_buf = config_dir.to_path_buf();
@@ -1830,6 +1840,7 @@ pub async fn start(
                         Arc::clone(&co),
                         Arc::clone(&eh),
                         Arc::clone(&tm),
+                        Arc::clone(&dr),
                     );
                 },
                 move |new_tok, _exp| {
@@ -1844,8 +1855,8 @@ pub async fn start(
                 },
             )
             .await;
-        });
-    }
+        })
+    };
 
     // Liveness-gated advertising: only advertise the model while llama-server actually
     // answers /health. If the engine has crashed/OOM'd mid-run (e.g. a 14B model on a
@@ -2313,6 +2324,7 @@ pub async fn start(
                         Arc::clone(&completions),
                         Arc::clone(&empty_health),
                         Arc::clone(&telemetry),
+                        Arc::clone(&draining),
                     );
                 }
             }
@@ -2321,7 +2333,14 @@ pub async fn start(
             }
         }
 
-        tokio::time::sleep(std::time::Duration::from_secs(rc.heartbeat_interval)).await;
+        tokio::select! {
+            biased;
+            sig = shutdown.recv() => {
+                shutdown.finish(sig, &client, &cfg.node_id, &active_jobs, Some(ws_handle)).await;
+                return Ok(());
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_secs(rc.heartbeat_interval)) => {}
+        }
     }
 }
 
@@ -2362,27 +2381,6 @@ pub async fn status(config_dir: &Path, orchestrator_url: &str) -> Result<(), Str
         }
     }
 
-    Ok(())
-}
-
-/// Toggle off-grid (maintenance) mode. Off-grid removes the node from job
-/// dispatch for planned downtime — no jobs are routed to it and it isn't
-/// penalized for being offline. Tamper slashing is unaffected.
-pub async fn set_off_grid(
-    config_dir: &Path,
-    orchestrator_url: &str,
-    off_grid: bool,
-) -> Result<(), String> {
-    let cfg = config::load_config(config_dir)?;
-    let client = OrchestratorClient::new(orchestrator_url, Some(cfg.auth_token.clone()));
-    client.set_off_grid(&cfg.node_id, off_grid).await?;
-    if off_grid {
-        println!("🔌 Node is now OFF-GRID (maintenance).");
-        println!("   It won't receive new jobs and won't be penalized for being offline.");
-        println!("   Run `sgl on-grid` when you're ready to serve again.");
-    } else {
-        println!("✅ Node is back ON-GRID — eligible to receive jobs again.");
-    }
     Ok(())
 }
 
