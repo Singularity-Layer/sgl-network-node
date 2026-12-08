@@ -19,6 +19,7 @@ mod runtime_hardening;
 mod se_identity;
 mod service;
 mod setup;
+mod shutdown;
 mod stream_relay;
 mod streamseal;
 mod stt;
