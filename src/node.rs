@@ -1145,6 +1145,50 @@ fn wedge_timeout_ms(model_path: &Path) -> u64 {
 
 /// A pinned external executable is a request to run the server engine. Never accept
 /// its identity and then silently serve through the in-process engine instead.
+/// A Linux build WITHOUT the GPU (Vulkan) backend: the `sgl-linux-*` CPU assets.
+const LINUX_CPU_BUILD: bool = cfg!(all(target_os = "linux", not(feature = "vulkan")));
+
+/// The inference engine when SGL_ENGINE is unset.
+///
+/// - macOS and Linux GPU builds: in-process. On macOS it keeps the decrypted prompt inside
+///   this attested process; on Linux GPU it was verified on a real NVIDIA A16 host (every
+///   layer on Vulkan0, 2s against 43s for the CPU build, identical token counts).
+/// - Linux CPU builds: the server engine. The embedded llama.cpp is compiled for baseline
+///   x86-64 (no AVX2/FMA: the release builds no target-cpu, and llama-cpp-sys-2 maps Rust
+///   target features straight to GGML flags), while the pinned llama-server picks the best
+///   CPU kernels at runtime. Measured on a 4-vCPU runner with Singularity MARC 0.8B: about
+///   1 minute per request through llama-server against 15 to 20 minutes in-process, so a
+///   CPU node defaulting to in-process timed out every Grid request. Raising the build's
+///   target-cpu would break older CPUs (SIGILL); runtime dispatch avoids that.
+/// - Windows: unchanged (in-process).
+fn default_engine_mode() -> crate::inference::EngineMode {
+    if cfg!(not(feature = "inprocess")) || LINUX_CPU_BUILD {
+        crate::inference::EngineMode::Server
+    } else {
+        crate::inference::EngineMode::InProcess
+    }
+}
+
+#[cfg(test)]
+mod default_engine_tests {
+    use super::{default_engine_mode, LINUX_CPU_BUILD};
+    use crate::inference::EngineMode;
+
+    #[test]
+    fn linux_cpu_builds_default_to_the_server_engine() {
+        let m = default_engine_mode();
+        if cfg!(all(target_os = "linux", not(feature = "vulkan"))) {
+            assert!(LINUX_CPU_BUILD);
+            assert_eq!(m, EngineMode::Server);
+        } else if cfg!(all(feature = "inprocess", target_os = "macos")) {
+            assert!(!LINUX_CPU_BUILD);
+            assert_eq!(m, EngineMode::InProcess);
+        } else if cfg!(all(feature = "inprocess", target_os = "linux", feature = "vulkan")) {
+            assert_eq!(m, EngineMode::InProcess);
+        }
+    }
+}
+
 fn select_pinned_llama_engine(
     mode: crate::inference::EngineMode,
     mode_explicit: bool,
@@ -1329,23 +1373,7 @@ pub async fn start(
             .unwrap_or(false);
         let engine_mode = match std::env::var("SGL_ENGINE").ok().as_deref() {
             Some(s) if !s.is_empty() => crate::inference::EngineMode::parse(s)?,
-            // macOS defaults to in-process: it is validated there, and it is what keeps the
-            // decrypted prompt inside this process instead of handing it to a llama-server
-            // child over a socket the operator can read.
-            #[cfg(all(feature = "inprocess", target_os = "macos"))]
-            _ => crate::inference::EngineMode::InProcess,
-            // Linux defaults to in-process too, now that the GPU path is proven.
-            //
-            // Verified on a real NVIDIA A16 host, not in a container: ggml reported
-            // "Found 1 Vulkan devices" and assigned every layer to Vulkan0, and the GPU build
-            // answered in 2s against 43s for the CPU build on the same box and model - with
-            // IDENTICAL tool call and token counts (184/22), so nobody is billed differently.
-            // Linux ships two artifacts and the installer picks by detecting a GPU, because a
-            // Vulkan-linked binary cannot start at all on a host without the Vulkan runtime.
-            #[cfg(all(feature = "inprocess", not(target_os = "macos")))]
-            _ => crate::inference::EngineMode::InProcess,
-            #[cfg(not(feature = "inprocess"))]
-            _ => crate::inference::EngineMode::Server,
+            _ => default_engine_mode(),
         };
         // xMESH uses llama.cpp's native /v1/systemone server endpoint. The embedded
         // llama-cpp crate does not expose the decision batch API yet, so this model
@@ -1387,6 +1415,20 @@ pub async fn start(
             engine_explicit,
             explicit_llama_server.is_some(),
         )?;
+        // Linux CPU builds default to the server engine (see default_engine_mode()). Operators
+        // who ran the earlier in-process default may never have installed llama.cpp, so put
+        // the pinned, hash-verified CPU build in place before starting. Best-effort: if the
+        // download fails, create() below falls back to the in-process engine.
+        let linux_cpu_server_default = LINUX_CPU_BUILD
+            && !engine_explicit
+            && explicit_llama_server.is_none()
+            && engine_mode == crate::inference::EngineMode::Server;
+        if linux_cpu_server_default && !crate::setup::managed_server_healthy() {
+            tracing::info!("Installing the pinned llama.cpp server for this CPU node (one-time)");
+            if let Err(e) = crate::setup::run(true).await {
+                tracing::warn!("llama.cpp install failed ({e}): trying existing installs");
+            }
+        }
 
         let model_pb = PathBuf::from(path);
         // Continuous batching applies to BOTH engines, sized by the same machine+model-aware
@@ -1501,6 +1543,14 @@ pub async fn start(
                     }
                 }
                 InferenceEngine::create(eng_config, crate::inference::EngineMode::Server).await?
+            }
+            Err(err) if linux_cpu_server_default && !gguf_systemone => {
+                tracing::warn!(
+                    "Server engine failed to start {name} ({err}): retrying with the in-process \
+                     engine (slower on CPU, but serving)"
+                );
+                InferenceEngine::create(eng_config, crate::inference::EngineMode::InProcess)
+                    .await?
             }
             Err(err) => return Err(err),
         };
