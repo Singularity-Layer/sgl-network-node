@@ -470,33 +470,6 @@ struct StreamOptions {
     include_usage: bool,
 }
 
-#[derive(Deserialize)]
-struct StreamChunk {
-    #[serde(default)]
-    choices: Vec<StreamChoice>,
-    #[serde(default)]
-    usage: Option<UsageInfo>,
-}
-
-#[derive(Deserialize)]
-struct StreamChoice {
-    #[serde(default)]
-    delta: StreamDelta,
-}
-
-#[derive(Deserialize, Default)]
-struct StreamDelta {
-    #[serde(default)]
-    content: Option<String>,
-    /// llama.cpp emits OpenAI-shaped tool-call deltas while streaming
-    /// (server-chat.cpp `server_chat_msg_diff_to_json_oaicompat`): each carries an
-    /// `index`, optionally `id`/`type`, and PARTIAL `function.arguments` fragments the
-    /// client concatenates. Forwarded verbatim rather than re-modelled, so we can't
-    /// drift from the upstream shape.
-    #[serde(default)]
-    tool_calls: Option<serde_json::Value>,
-}
-
 /// One event from a streaming completion: a batch of decoded text (with the
 /// number of tokens it carries, for partial billing), or the terminal marker
 /// carrying final token counts. A generation failure is signalled by the
@@ -520,38 +493,6 @@ pub enum StreamEvent {
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
-}
-
-#[derive(Deserialize)]
-struct ChatCompletionResponse {
-    choices: Vec<ChatChoice>,
-    usage: Option<UsageInfo>,
-}
-
-#[derive(Deserialize)]
-struct ChatChoice {
-    message: RespMessage,
-    #[serde(default)]
-    finish_reason: Option<String>,
-}
-
-/// Assistant reply from llama-server. `content` is Option because a tool-call-only reply sets
-/// it to null; `tool_calls` carries the OpenAI function-call array verbatim when the model
-/// invokes a tool (populated only when the server ran with `--jinja`).
-#[derive(Deserialize)]
-struct RespMessage {
-    #[serde(default)]
-    content: Option<String>,
-    #[serde(default)]
-    tool_calls: Option<serde_json::Value>,
-}
-
-#[derive(Deserialize)]
-#[allow(dead_code)] // total_tokens is part of the llama.cpp response shape
-struct UsageInfo {
-    prompt_tokens: Option<u32>,
-    completion_tokens: Option<u32>,
-    total_tokens: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -1183,30 +1124,7 @@ impl ServerEngine {
             return Err(format!("Inference failed: {text}"));
         }
 
-        let result: ChatCompletionResponse = resp
-            .json()
-            .await
-            .map_err(|e| format!("Failed to parse inference response: {e}"))?;
-
-        let choice = result.choices.first().ok_or("No completion returned")?;
-
-        Ok(InferenceResult {
-            // A tool-call-only reply has null content — normalise to "" so downstream stays simple.
-            content: choice.message.content.clone().unwrap_or_default(),
-            model: self.config.model_name.clone(),
-            prompt_tokens: result
-                .usage
-                .as_ref()
-                .and_then(|u| u.prompt_tokens)
-                .unwrap_or(0),
-            completion_tokens: result
-                .usage
-                .as_ref()
-                .and_then(|u| u.completion_tokens)
-                .unwrap_or(0),
-            tool_calls: choice.message.tool_calls.clone(),
-            finish_reason: choice.finish_reason.clone(),
-        })
+        crate::chat_wire::read_completion(resp, self.config.model_name.clone()).await
     }
 
     /// Streaming chat completion. Calls llama-server with `stream:true`, reads the
@@ -1225,12 +1143,6 @@ impl ServerEngine {
         max_tokens: i32,
         tx: tokio::sync::mpsc::Sender<StreamEvent>,
     ) -> Result<(), String> {
-        // Flush a batch every N decoded deltas. Keeps the POST count bounded
-        // (~tokens/N requests) while still feeling live. Time-based flushing is a
-        // later refinement; count-based is enough for current model speeds.
-        const FLUSH_EVERY: u32 = 6;
-        const MAX_SSE_BUF: usize = 2 * 1024 * 1024;
-
         let url = format!("{}/v1/chat/completions", self.base_url);
         let body = ChatCompletionStreamRequest {
             messages,
@@ -1261,7 +1173,7 @@ impl ServerEngine {
                 Err(e) => return Err(inference_transport_error(e)),
             }
         }
-        let mut resp =
+        let resp =
             resp.ok_or_else(|| "Inference backend unavailable; retry shortly".to_string())?;
 
         if !resp.status().is_success() {
@@ -1269,119 +1181,7 @@ impl ServerEngine {
             return Err(format!("Inference failed: {text}"));
         }
 
-        let mut buf: Vec<u8> = Vec::new();
-        let mut pending = String::new();
-        let mut batched: u32 = 0; // tokens accumulated in `pending`
-        let mut emitted: u32 = 0; // total content deltas seen (fallback count)
-        let mut prompt_tokens: u32 = 0;
-        let mut completion_tokens: u32 = 0;
-
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| format!("stream read failed: {e}"))?
-        {
-            if buf.len() + chunk.len() > MAX_SSE_BUF {
-                return Err("SSE buffer exceeded maximum size".to_string());
-            }
-            buf.extend_from_slice(&chunk);
-
-            // Drain complete newline-delimited lines from the buffer.
-            while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
-                let line_bytes: Vec<u8> = buf.drain(..=nl).collect();
-                let line = String::from_utf8_lossy(&line_bytes);
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                let data = match line.strip_prefix("data:") {
-                    Some(d) => d.trim(),
-                    None => continue,
-                };
-                if data == "[DONE]" {
-                    // Clean end of stream → flush the tail, then the terminal Done.
-                    if !pending.is_empty() {
-                        let _ = tx
-                            .send(StreamEvent::Delta {
-                                text: std::mem::take(&mut pending),
-                                tokens: batched,
-                            })
-                            .await;
-                    }
-                    let c = if completion_tokens > 0 {
-                        completion_tokens
-                    } else {
-                        emitted
-                    };
-                    let _ = tx
-                        .send(StreamEvent::Done {
-                            prompt_tokens,
-                            completion_tokens: c,
-                        })
-                        .await;
-                    return Ok(());
-                }
-                let parsed: StreamChunk = match serde_json::from_str(data) {
-                    Ok(p) => p,
-                    Err(_) => continue, // ignore keep-alives / non-JSON lines
-                };
-                if let Some(u) = parsed.usage {
-                    prompt_tokens = u.prompt_tokens.unwrap_or(prompt_tokens);
-                    completion_tokens = u.completion_tokens.unwrap_or(completion_tokens);
-                }
-                for ch in parsed.choices {
-                    // Tool-call deltas: flush any pending TEXT first so the client sees
-                    // deltas in the order the model produced them, then forward the
-                    // tool delta verbatim. Ordering matters — a tool call emitted before
-                    // buffered prose would otherwise arrive after it.
-                    if let Some(tc) = ch.delta.tool_calls {
-                        if !pending.is_empty()
-                            && tx
-                                .send(StreamEvent::Delta {
-                                    text: std::mem::take(&mut pending),
-                                    tokens: batched,
-                                })
-                                .await
-                                .is_err()
-                        {
-                            return Ok(());
-                        }
-                        batched = 0;
-                        emitted += 1;
-                        if tx.send(StreamEvent::ToolCalls { delta: tc }).await.is_err() {
-                            return Ok(());
-                        }
-                    }
-                    if let Some(c) = ch.delta.content {
-                        if !c.is_empty() {
-                            pending.push_str(&c);
-                            batched += 1;
-                            emitted += 1;
-                            if batched >= FLUSH_EVERY {
-                                if tx
-                                    .send(StreamEvent::Delta {
-                                        text: std::mem::take(&mut pending),
-                                        tokens: batched,
-                                    })
-                                    .await
-                                    .is_err()
-                                {
-                                    // Consumer dropped (client aborted). Stop
-                                    // generating; the node settles the partial.
-                                    return Ok(());
-                                }
-                                batched = 0;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Upstream ended WITHOUT a `[DONE]` sentinel → treat as a generation failure
-        // (truncation), NOT a successful completion. The caller fails the job and
-        // aborts the client stream; the client never sees a forged `final`.
-        Err("inference stream ended without [DONE] (truncated)".to_string())
+        crate::chat_wire::relay_stream(resp, tx).await
     }
 }
 
@@ -1436,6 +1236,8 @@ pub enum InferenceEngine {
     Image(Box<crate::image::ImageEngine>),
     Video(Box<crate::video::VideoEngine>),
     Server(ServerEngine),
+    /// `sgl start --upstream`: a provider's OpenAI-compatible API (see upstream.rs).
+    Upstream(Box<crate::upstream::UpstreamEngine>),
     #[cfg(feature = "inprocess")]
     InProcess(crate::inprocess::InProcessEngine),
     /// Dedicated embedding engine (#231). A node is embeddings-OR-chat; when the configured model
@@ -1466,6 +1268,7 @@ impl InferenceEngine {
             InferenceEngine::Image(_) => crate::image::ENGINE_LABEL,
             InferenceEngine::Video(_) => crate::video::ENGINE_LABEL,
             InferenceEngine::Server(_) => "server",
+            InferenceEngine::Upstream(_) => "upstream",
             #[cfg(feature = "inprocess")]
             InferenceEngine::InProcess(_) => "inprocess",
             #[cfg(feature = "inprocess")]
@@ -1490,6 +1293,7 @@ impl InferenceEngine {
             InferenceEngine::Image(_) => "metal",
             InferenceEngine::Video(_) => "cuda",
             InferenceEngine::Server(e) => *e.accelerator.lock().unwrap_or_else(|p| p.into_inner()),
+            InferenceEngine::Upstream(_) => "unknown",
             #[cfg(feature = "inprocess")]
             _ => crate::telemetry::inprocess_accelerator(gpu_layers),
         }
@@ -1650,6 +1454,7 @@ impl InferenceEngine {
             InferenceEngine::Image(e) => e.is_healthy(),
             InferenceEngine::Video(e) => e.is_healthy(),
             InferenceEngine::Server(e) => e.is_healthy().await,
+            InferenceEngine::Upstream(e) => e.is_healthy().await,
             #[cfg(feature = "inprocess")]
             InferenceEngine::InProcess(e) => e.is_healthy(),
             #[cfg(feature = "inprocess")]
@@ -1666,7 +1471,7 @@ impl InferenceEngine {
             InferenceEngine::Stt(_) => false,
             InferenceEngine::Tts(_) => false,
             InferenceEngine::Image(_) | InferenceEngine::Video(_) => false,
-            InferenceEngine::Server(_) => false,
+            InferenceEngine::Server(_) | InferenceEngine::Upstream(_) => false,
             #[cfg(feature = "inprocess")]
             InferenceEngine::InProcess(e) => e.backend_failed(),
             #[cfg(feature = "inprocess")]
@@ -1683,6 +1488,7 @@ impl InferenceEngine {
             InferenceEngine::Image(_) | InferenceEngine::Video(_) => false,
             // Server engine in --embedding mode (the non-`inprocess`/Windows path).
             InferenceEngine::Server(e) => e.is_embedding(),
+            InferenceEngine::Upstream(_) => false,
             #[cfg(feature = "inprocess")]
             InferenceEngine::Embed(_) => true,
             #[cfg(feature = "inprocess")]
@@ -1701,6 +1507,7 @@ impl InferenceEngine {
             InferenceEngine::Tts(_) => false,
             InferenceEngine::Image(_) | InferenceEngine::Video(_) => false,
             InferenceEngine::Server(e) => e.is_vision(),
+            InferenceEngine::Upstream(_) => false,
             #[cfg(all(feature = "inprocess", feature = "vision"))]
             InferenceEngine::InProcess(e) => e.is_vision(),
             #[cfg(all(feature = "inprocess", not(feature = "vision")))]
@@ -1723,6 +1530,7 @@ impl InferenceEngine {
             InferenceEngine::Tts(_) => false,
             InferenceEngine::Image(_) | InferenceEngine::Video(_) => false,
             InferenceEngine::Server(e) => !e.is_embedding(),
+            InferenceEngine::Upstream(_) => true,
             #[cfg(all(feature = "inprocess", feature = "vision"))]
             InferenceEngine::InProcess(e) => e.tool_format().supports_tools(),
             #[cfg(all(feature = "inprocess", not(feature = "vision")))]
@@ -1741,6 +1549,7 @@ impl InferenceEngine {
             InferenceEngine::Tts(_) => None,
             InferenceEngine::Image(_) | InferenceEngine::Video(_) => None,
             InferenceEngine::Server(e) => e.embedding_dim(),
+            InferenceEngine::Upstream(_) => None,
             #[cfg(feature = "inprocess")]
             InferenceEngine::Embed(e) => Some(e.dim()),
             #[cfg(feature = "inprocess")]
@@ -1863,6 +1672,7 @@ impl InferenceEngine {
             InferenceEngine::Image(e) => e.stop(),
             InferenceEngine::Video(e) => e.stop(),
             InferenceEngine::Server(e) => e.stop(),
+            InferenceEngine::Upstream(_) => {}
             #[cfg(feature = "inprocess")]
             InferenceEngine::InProcess(_) => { /* worker stops when the engine is dropped */ }
             #[cfg(feature = "inprocess")]
@@ -1888,6 +1698,7 @@ impl InferenceEngine {
                 Err("this node is a media node".into())
             }
             InferenceEngine::Server(e) => e.embed(inputs, input_type, dimensions).await,
+            InferenceEngine::Upstream(_) => Err("this node serves chat only".into()),
             #[cfg(feature = "inprocess")]
             InferenceEngine::Embed(e) => e.embed(inputs, input_type, dimensions).await,
             #[cfg(feature = "inprocess")]
@@ -1903,6 +1714,7 @@ impl InferenceEngine {
             InferenceEngine::Image(e) => e.restart().await,
             InferenceEngine::Video(e) => e.restart().await,
             InferenceEngine::Server(e) => e.restart().await,
+            InferenceEngine::Upstream(e) => e.restart().await,
             // In-process: there is no child process to restart — the engine IS this process,
             // and a wedged native llama.cpp call can never be recovered from Rust. The node
             // only calls restart() after a sustained unhealthy streak, so the correct (and
@@ -1940,6 +1752,7 @@ impl InferenceEngine {
             InferenceEngine::Tts(_) => self.restart().await,
             InferenceEngine::Image(_) | InferenceEngine::Video(_) => self.restart().await,
             InferenceEngine::Server(e) => e.restart_no_swap().await,
+            InferenceEngine::Upstream(_) => self.restart().await,
             #[cfg(feature = "inprocess")]
             InferenceEngine::InProcess(_) => self.restart().await,
             #[cfg(feature = "inprocess")]
@@ -1947,8 +1760,12 @@ impl InferenceEngine {
         }
     }
 
+    /// `model` is the job's Grid model id. Only the upstream engine reads it (one upstream
+    /// node can serve several models); every local engine serves exactly its one model.
+    #[allow(clippy::too_many_arguments)]
     pub async fn chat_completion(
         &self,
+        model: Option<&str>,
         messages: serde_json::Value,
         temperature: f64,
         max_tokens: i32,
@@ -1968,6 +1785,10 @@ impl InferenceEngine {
             }
             InferenceEngine::Server(e) => {
                 e.chat_completion(messages, temperature, max_tokens, tools, tool_choice)
+                    .await
+            }
+            InferenceEngine::Upstream(e) => {
+                e.chat_completion(model, messages, temperature, max_tokens, tools, tool_choice)
                     .await
             }
             #[cfg(feature = "inprocess")]
@@ -2012,8 +1833,10 @@ impl InferenceEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn chat_completion_stream(
         &self,
+        model: Option<&str>,
         messages: serde_json::Value,
         tools: Option<serde_json::Value>,
         tool_choice: Option<serde_json::Value>,
@@ -2035,6 +1858,18 @@ impl InferenceEngine {
             InferenceEngine::Server(e) => {
                 e.chat_completion_stream(messages, tools, tool_choice, temperature, max_tokens, tx)
                     .await
+            }
+            InferenceEngine::Upstream(e) => {
+                e.chat_completion_stream(
+                    model,
+                    messages,
+                    tools,
+                    tool_choice,
+                    temperature,
+                    max_tokens,
+                    tx,
+                )
+                .await
             }
             #[cfg(feature = "inprocess")]
             InferenceEngine::InProcess(e) => {

@@ -59,6 +59,9 @@ struct RegisterRequest {
     ram_gb: f64,
     gpu_model: String,
     supported_runtimes: Vec<String>,
+    /// "upstream" for `sgl start --upstream`; omitted for a normal node (byte-identical body).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node_kind: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -447,6 +450,46 @@ struct ErrorBody {
     error: String,
 }
 
+/// The /grid/nodes/register body. A normal node's body is unchanged (no `node_kind`,
+/// runtime "llama.cpp"); an upstream node adds `node_kind: "upstream"` and runtime "upstream".
+fn register_request(
+    wallet: &str,
+    code: Option<&str>,
+    tee_type: &str,
+    models: &[String],
+    public_key: &str,
+    caps: &TeeCapabilities,
+    node_kind: Option<&str>,
+) -> RegisterRequest {
+    let runtime = if node_kind == Some("upstream") {
+        "upstream"
+    } else {
+        "llama.cpp"
+    };
+    RegisterRequest {
+        wallet_address: wallet.to_string(),
+        registration_code: code.map(|s| s.to_string()),
+        tee_type: tee_type.to_string(),
+        available_models: models.to_vec(),
+        public_key: public_key.to_string(),
+        cpu_cores: caps.cpu_cores,
+        ram_gb: caps.memory_gb,
+        gpu_model: caps.gpu.clone(),
+        supported_runtimes: vec![runtime.to_string()],
+        node_kind: node_kind.map(str::to_string),
+    }
+}
+
+/// Register refused an upstream node whose wallet is not on the invite list.
+pub fn is_upstream_invite_only(status: u16, body: &str) -> bool {
+    status == 403
+        && serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| v.get("code").and_then(|c| c.as_str()).map(str::to_string))
+            .as_deref()
+            == Some("upstream_invite_only")
+}
+
 impl OrchestratorClient {
     pub fn new(base_url: &str, auth_token: Option<String>) -> Self {
         // Refuse to send the node auth token over plaintext: require https except
@@ -510,6 +553,7 @@ impl OrchestratorClient {
         self.auth_token.read().unwrap().clone()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn register(
         &self,
         wallet: &str,
@@ -518,20 +562,11 @@ impl OrchestratorClient {
         models: &[String],
         public_key: &str,
         caps: &TeeCapabilities,
+        node_kind: Option<&str>,
     ) -> Result<RegisterResponse, String> {
         let url = format!("{}/grid/nodes/register", self.base_url);
 
-        let body = RegisterRequest {
-            wallet_address: wallet.to_string(),
-            registration_code: code.map(|s| s.to_string()),
-            tee_type: tee_type.to_string(),
-            available_models: models.to_vec(),
-            public_key: public_key.to_string(),
-            cpu_cores: caps.cpu_cores,
-            ram_gb: caps.memory_gb,
-            gpu_model: caps.gpu.clone(),
-            supported_runtimes: vec!["llama.cpp".to_string()],
-        };
+        let body = register_request(wallet, code, tee_type, models, public_key, caps, node_kind);
 
         let resp = self
             .client
@@ -544,6 +579,9 @@ impl OrchestratorClient {
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
+            if is_upstream_invite_only(status.as_u16(), &text) {
+                return Err(crate::upstream::INVITE_ONLY_MESSAGE.to_string());
+            }
             if let Ok(err) = serde_json::from_str::<ErrorBody>(&text) {
                 return Err(format!("Registration failed ({status}): {}", err.error));
             }
@@ -1547,5 +1585,52 @@ mod media_price_tests {
         );
         // 403 without the disabled code is an auth failure, not the lane message.
         assert!(map_media_price_error(403, r#"{"error":"bad token"}"#).contains("bad token"));
+    }
+}
+
+#[cfg(test)]
+mod register_wire_tests {
+    use super::*;
+
+    fn caps() -> TeeCapabilities {
+        TeeCapabilities {
+            tee_type: "none".into(),
+            secure_enclave_available: false,
+            chip: "x".into(),
+            cpu_cores: 8,
+            memory_gb: 16.0,
+            gpu: "none".into(),
+            metal_support: false,
+        }
+    }
+
+    #[test]
+    fn a_normal_register_body_is_unchanged() {
+        let body = register_request("W", Some("C"), "apple_se", &["m".into()], "PK", &caps(), None);
+        let v = serde_json::to_value(&body).unwrap();
+        assert!(v.get("node_kind").is_none());
+        assert_eq!(v["supported_runtimes"], serde_json::json!(["llama.cpp"]));
+        let keys: Vec<&str> = v.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+        assert_eq!(keys.len(), 9, "{keys:?}");
+    }
+
+    #[test]
+    fn an_upstream_register_body_says_so() {
+        let models = vec!["grid-a".to_string(), "grid-b".to_string()];
+        let body = register_request("W", Some("C"), "none", &models, "PK", &caps(), Some("upstream"));
+        let v = serde_json::to_value(&body).unwrap();
+        assert_eq!(v["node_kind"], "upstream");
+        assert_eq!(v["tee_type"], "none");
+        assert_eq!(v["available_models"], serde_json::json!(["grid-a", "grid-b"]));
+        assert_eq!(v["supported_runtimes"], serde_json::json!(["upstream"]));
+    }
+
+    #[test]
+    fn invite_only_is_recognised_by_its_code() {
+        let body = r#"{"code":"upstream_invite_only","error":"x"}"#;
+        assert!(is_upstream_invite_only(403, body));
+        assert!(!is_upstream_invite_only(401, body));
+        assert!(!is_upstream_invite_only(403, r#"{"error":"forbidden"}"#));
+        assert!(!is_upstream_invite_only(403, "not json"));
     }
 }
