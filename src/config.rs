@@ -9,6 +9,10 @@ pub struct NodeConfig {
     pub tee_type: String,
     pub orchestrator_url: String,
     pub keypair_path: String,
+    /// "upstream" for a node registered by `sgl start --upstream`. Absent (and never written)
+    /// for a normal node, so its node.json is byte-identical to before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_kind: Option<String>,
 }
 
 pub fn resolve_config_dir(custom: Option<&str>) -> PathBuf {

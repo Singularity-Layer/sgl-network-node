@@ -1,3 +1,4 @@
+mod chat_wire;
 mod config;
 mod crypto;
 mod e2e_v3;
@@ -12,6 +13,7 @@ mod image_job;
 mod inference;
 #[cfg(feature = "inprocess")]
 mod inprocess;
+mod login_lock;
 mod multimodal;
 mod node;
 mod orchestrator;
@@ -27,6 +29,8 @@ mod telemetry;
 mod toolcall;
 mod tts;
 mod update;
+mod upstream;
+mod upstream_node;
 mod video;
 mod video_job;
 mod ws;
@@ -219,6 +223,32 @@ enum Commands {
         /// `stream: true`. Kept so existing scripts still parse.
         #[arg(long, default_value = "false", hide = true)]
         enable_streaming: bool,
+
+        /// Upstream mode (invite-only): serve Grid chat jobs from a provider's OpenAI-compatible
+        /// API at this base URL (e.g. https://api.example.com/v1) instead of a local model.
+        /// https only (http is allowed for localhost). Needs --key-env and --model.
+        #[arg(
+            long,
+            requires_all = ["key_env", "upstream_models"],
+            conflicts_with_all = [
+                "model_path", "model_name", "llama_server_path", "llama_server_sha256",
+                "embedding_python", "stt_whisper", "stt_whisper_sha256", "stt_python",
+                "stt_smoke_dir", "tts_python", "tts_model_dir", "image_python",
+                "image_model_dir", "video_model", "systemone_sidecar_url", "mmproj_path",
+                "image_max_tokens",
+            ]
+        )]
+        upstream: Option<String>,
+
+        /// Upstream mode: the NAME of the environment variable holding the provider API key.
+        /// The key stays on this machine: it is never logged, saved or sent to the Grid.
+        #[arg(long, requires = "upstream")]
+        key_env: Option<String>,
+
+        /// Upstream mode: a Grid model id to serve, optionally `=<provider model name>`
+        /// (e.g. --model gpt-oss-120b=openai/gpt-oss-120b). Repeat for more models (max 8).
+        #[arg(long = "model", id = "upstream_models", requires = "upstream")]
+        upstream_models: Vec<String>,
     },
 
     /// Show node status, hardware capabilities, and orchestrator info
@@ -610,7 +640,30 @@ async fn main() {
             batch_size,
             heartbeat_interval,
             enable_streaming,
+            upstream,
+            key_env,
+            upstream_models,
         } => {
+            // Upstream mode: check the flags, read the key, probe the provider and make sure
+            // this config folder holds an upstream node BEFORE anything else starts.
+            let upstream = match upstream {
+                None => None,
+                Some(url) => match upstream_node::prepare(
+                    &config_dir,
+                    &cli.orchestrator_url,
+                    &url,
+                    key_env.as_deref().unwrap_or_default(),
+                    &upstream_models,
+                )
+                .await
+                {
+                    Ok(engine) => Some(engine),
+                    Err(e) => {
+                        eprintln!("{e}");
+                        std::process::exit(1);
+                    }
+                },
+            };
             // --gpu-layers-auto → sentinel (u32::MAX) so the inference engine lets llama.cpp
             // auto-fit the GPU offload to the card's VRAM (see inference::GPU_LAYERS_AUTO).
             let gpu_layers = if gpu_layers_auto {
@@ -633,6 +686,8 @@ async fn main() {
                     .ok()
                     .filter(|s| !s.trim().is_empty())
             });
+            // Upstream mode serves chat only: no System One, even from the environment.
+            let systemone_sidecar_url = systemone_sidecar_url.filter(|_| upstream.is_none());
             let video = match video.config(&config_dir) {
                 Ok(video) => video,
                 Err(e) => {
@@ -670,6 +725,7 @@ async fn main() {
                 image_max_tokens,
                 inference_port,
                 &rc,
+                upstream,
             )
             .await
             {
@@ -865,5 +921,86 @@ async fn main() {
                 std::process::exit(1);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod upstream_flag_tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("sgl").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn upstream_flags_parse_with_repeated_models() {
+        let cli = parse(&[
+            "start",
+            "--upstream",
+            "https://api.example.com/v1",
+            "--key-env",
+            "PROVIDER_KEY",
+            "--model",
+            "gpt-oss-120b=openai/gpt-oss-120b",
+            "--model",
+            "llama-3.3-70b",
+        ])
+        .unwrap();
+        let Commands::Start {
+            upstream,
+            key_env,
+            upstream_models,
+            model_name,
+            ..
+        } = cli.command
+        else {
+            panic!("expected start");
+        };
+        assert_eq!(upstream.as_deref(), Some("https://api.example.com/v1"));
+        assert_eq!(key_env.as_deref(), Some("PROVIDER_KEY"));
+        assert_eq!(upstream_models, ["gpt-oss-120b=openai/gpt-oss-120b", "llama-3.3-70b"]);
+        assert!(model_name.is_none(), "--model is not --model-name");
+    }
+
+    #[test]
+    fn upstream_needs_key_env_and_a_model() {
+        assert!(parse(&["start", "--upstream", "https://a.example/v1", "--model", "m"]).is_err());
+        assert!(parse(&["start", "--upstream", "https://a.example/v1", "--key-env", "K"]).is_err());
+        assert!(parse(&["start", "--key-env", "K"]).is_err());
+        assert!(parse(&["start", "--model", "m"]).is_err());
+    }
+
+    #[test]
+    fn upstream_refuses_local_model_and_media_flags() {
+        let base = ["start", "--upstream", "https://a.example/v1", "--key-env", "K", "--model", "m"];
+        for extra in [
+            &["--model-path", "x.gguf"][..],
+            &["--model-name", "m"],
+            &["--systemone-sidecar-url", "http://127.0.0.1:1"],
+            &["--tts-python", "p"],
+            &["--image-python", "p"],
+            &["--embedding-python", "p"],
+            &["--stt-python", "p"],
+            &["--mmproj-path", "p"],
+            &["--video-model", "wan2.1-t2v-1.3b"],
+        ] {
+            let args: Vec<&str> = base.iter().chain(extra.iter()).copied().collect();
+            assert!(parse(&args).is_err(), "{extra:?} must conflict with --upstream");
+        }
+    }
+
+    #[test]
+    fn a_normal_start_is_unchanged() {
+        let cli = parse(&["start", "--model-path", "m.gguf", "--model-name", "m"]).unwrap();
+        let Commands::Start {
+            upstream,
+            key_env,
+            upstream_models,
+            ..
+        } = cli.command
+        else {
+            panic!("expected start");
+        };
+        assert!(upstream.is_none() && key_env.is_none() && upstream_models.is_empty());
     }
 }

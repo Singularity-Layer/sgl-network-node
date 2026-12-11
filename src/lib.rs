@@ -19,6 +19,7 @@ pub mod encryption;
 // live in crypto.rs.
 pub mod crypto;
 pub mod e2e_v3;
+pub mod chat_wire;
 pub mod inference;
 // Engine installer — inference.rs drives the crash-loop auto-swap through it.
 #[cfg(feature = "inprocess")]
@@ -28,3 +29,5 @@ pub mod setup;
 // inference.rs labels its backend through it (heartbeat telemetry).
 pub mod telemetry;
 pub mod toolcall;
+// `sgl start --upstream`: serve a provider's OpenAI-compatible API (tests/upstream_mock.rs).
+pub mod upstream;

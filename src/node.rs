@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::login_lock::LoginLock;
+
 /// Unix-ms now (for the inference-progress watchdog).
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -504,7 +506,7 @@ async fn run_canary(engine: &InferenceEngine) -> CanaryOutcome {
     let messages = serde_json::json!([
         { "role": "user", "content": "Reply with the single word: ok" }
     ]);
-    let probe = engine.chat_completion(messages, 0.0, 8, None, None);
+    let probe = engine.chat_completion(None, messages, 0.0, 8, None, None);
     match tokio::time::timeout(std::time::Duration::from_secs(20), probe).await {
         Ok(Ok(r)) => {
             if r.content.trim().is_empty() {
@@ -758,7 +760,7 @@ pub async fn init(
     tracing::info!("Registering with orchestrator at {orchestrator_url}...");
     let client = OrchestratorClient::new(orchestrator_url, None);
     let registration = client
-        .register(wallet, None, tee_type, models, &public_key, &caps)
+        .register(wallet, None, tee_type, models, &public_key, &caps, None)
         .await?;
 
     tracing::info!("Registered! Node ID: {}", registration.node_id);
@@ -770,6 +772,7 @@ pub async fn init(
         tee_type: tee_type.to_string(),
         orchestrator_url: orchestrator_url.to_string(),
         keypair_path: kp_path.to_string_lossy().to_string(),
+        node_kind: None,
     };
 
     config::save_config(config_dir, &node_config)?;
@@ -778,60 +781,6 @@ pub async fn init(
     tracing::info!("Run `sgl attest` to verify identity before receiving jobs.");
 
     Ok(())
-}
-
-/// `sgl login` — browser device-authorization flow.
-/// A login in progress holds this lock (a file in the config dir). Before it existed, a second
-/// `sgl login` overwrote the key file the first was about to register: the first login, approved in the
-/// browser, then registered its own (older) key while the file held the newer one, and the node could
-/// never sign anything the Grid accepted. A lock older than the device-auth session is a crash leftover.
-const LOGIN_LOCK_STALE_SECS: u64 = 20 * 60;
-
-struct LoginLock {
-    path: PathBuf,
-}
-
-impl LoginLock {
-    fn acquire(config_dir: &Path) -> Result<Self, String> {
-        crate::crypto::create_secure_dir(config_dir)?;
-        let path = config_dir.join("login.lock");
-        for _ in 0..2 {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(mut file) => {
-                    use std::io::Write;
-                    let _ = writeln!(file, "{}", std::process::id());
-                    return Ok(Self { path });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let age = std::fs::metadata(&path)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.elapsed().ok())
-                        .map(|d| d.as_secs())
-                        .unwrap_or(u64::MAX);
-                    if age > LOGIN_LOCK_STALE_SECS {
-                        let _ = std::fs::remove_file(&path);
-                        continue;
-                    }
-                    return Err(format!(
-                        "Another login is already in progress (started {age}s ago). Finish it in your browser, or wait a few minutes for it to expire."
-                    ));
-                }
-                Err(e) => return Err(format!("Couldn't start login: {e}")),
-            }
-        }
-        Err("Couldn't take the login lock. Try again.".to_string())
-    }
-}
-
-impl Drop for LoginLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
 }
 
 /// Save the key ONLY after the Grid accepted this exact public key, then read it back and require the
@@ -846,11 +795,24 @@ fn save_registered_keypair(keypair: &NodeKeypair, kp_path: &Path) -> Result<(), 
     Ok(())
 }
 
+/// `sgl login` — browser device-authorization flow.
 pub async fn login(
     config_dir: &Path,
     orchestrator_url: &str,
     tee_type: &str,
     models: &[String],
+) -> Result<(), String> {
+    login_as(config_dir, orchestrator_url, tee_type, models, None).await
+}
+
+/// The device-authorization login for a node of `node_kind` (None = a normal node; "upstream"
+/// is used by `sgl start --upstream`, see upstream_node.rs).
+pub async fn login_as(
+    config_dir: &Path,
+    orchestrator_url: &str,
+    tee_type: &str,
+    models: &[String],
+    node_kind: Option<&str>,
 ) -> Result<(), String> {
     let cfg_path = config::config_path(config_dir);
     if cfg_path.exists() {
@@ -946,6 +908,7 @@ pub async fn login(
             models,
             &public_key,
             &caps,
+            node_kind,
         )
         .await?;
 
@@ -957,12 +920,14 @@ pub async fn login(
         tee_type: tee_type.to_string(),
         orchestrator_url: orchestrator_url.to_string(),
         keypair_path: kp_path.to_string_lossy().to_string(),
+        node_kind: node_kind.map(str::to_string),
     };
     config::save_config(config_dir, &node_config)?;
-    tracing::info!(
-        "Linked! Node ID: {}. Run `sgl attest`, then `sgl start --model-path <model.gguf>`.",
-        node_config.node_id
-    );
+    let next = match node_kind {
+        Some(_) => "Attesting, then starting.",
+        None => "Run `sgl attest`, then `sgl start --model-path <model.gguf>`.",
+    };
+    tracing::info!("Linked! Node ID: {}. {next}", node_config.node_id);
     Ok(())
 }
 
@@ -1009,7 +974,7 @@ pub async fn login_headless(
     let client = OrchestratorClient::new(orchestrator_url, None);
     tracing::info!("Registering node headlessly for wallet {wallet}...");
     let registration = client
-        .register(wallet, Some(code), tee_type, models, &public_key, &caps)
+        .register(wallet, Some(code), tee_type, models, &public_key, &caps, None)
         .await?;
 
     save_registered_keypair(&keypair, &kp_path)?;
@@ -1020,6 +985,7 @@ pub async fn login_headless(
         tee_type: tee_type.to_string(),
         orchestrator_url: orchestrator_url.to_string(),
         keypair_path: kp_path.to_string_lossy().to_string(),
+        node_kind: None,
     };
     config::save_config(config_dir, &node_config)?;
     tracing::info!(
@@ -1289,6 +1255,7 @@ pub async fn start(
     image_max_tokens: Option<u32>,
     inference_port: u16,
     rc: &ResourceConfig,
+    upstream: Option<crate::upstream::UpstreamEngine>,
 ) -> Result<(), String> {
     let explicit_llama_server =
         crate::inference::explicit_llama_server(llama_server_path, llama_server_sha256)?;
@@ -1296,6 +1263,7 @@ pub async fn start(
         return Err("--llama-server-path requires --model-path".to_string());
     }
     let cfg = config::load_config(config_dir)?;
+    crate::upstream_node::check_kind(&cfg, upstream.is_some())?;
     let keypair = NodeKeypair::load(&config::keypair_path(config_dir))?;
 
     let client = Arc::new(OrchestratorClient::new(
@@ -1372,7 +1340,12 @@ pub async fn start(
             .filter(|n| crate::image::is_image_model(n))
             .and(image_model_dir))
         .or(video.as_ref().and_then(|v| v.model_dir.to_str()));
-    if let Some(path) = model_path {
+    if let Some(up) = upstream {
+        // Upstream mode: no model file, no llama-server/MLX. main.rs refuses every local flag.
+        models = up.grid_models();
+        effective_slots = crate::upstream_node::slots(rc.max_jobs);
+        engine = Some(Arc::new(InferenceEngine::Upstream(Box::new(up))));
+    } else if let Some(path) = model_path {
         let name = model_name.map(|s| s.to_string()).unwrap_or_else(|| {
             Path::new(path)
                 .file_stem()
@@ -3287,6 +3260,7 @@ async fn execute_inference(
 
     let result = engine
         .chat_completion(
+            job.model.as_deref(),
             p.messages,
             p.temperature,
             p.max_tokens,
@@ -4236,9 +4210,10 @@ async fn process_inference_stream(
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::inference::StreamEvent>(64);
     let engine2 = engine.clone();
+    let model = job.model.clone();
     let inf = tokio::spawn(async move {
         engine2
-            .chat_completion_stream(messages, tools, tool_choice, temperature, max_tokens, tx)
+            .chat_completion_stream(model.as_deref(), messages, tools, tool_choice, temperature, max_tokens, tx)
             .await
     });
 
@@ -4978,30 +4953,6 @@ mod login_race_tests {
         let dir = std::env::temp_dir().join(format!("sgl-login-{tag}-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
-    }
-
-    #[test]
-    fn a_second_login_is_refused_while_the_first_is_waiting() {
-        let dir = temp_dir("lock");
-        let first = LoginLock::acquire(&dir).expect("first login takes the lock");
-        let second = LoginLock::acquire(&dir);
-        assert!(second.is_err(), "a second login must not run at the same time");
-        assert!(second.err().unwrap().contains("already in progress"));
-        drop(first);
-        assert!(LoginLock::acquire(&dir).is_ok(), "the lock is released when the login ends");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_crashed_logins_old_lock_does_not_block_forever() {
-        let dir = temp_dir("stale");
-        let lock_path = dir.join("login.lock");
-        std::fs::write(&lock_path, "99999\n").unwrap();
-        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(LOGIN_LOCK_STALE_SECS + 60);
-        let file = std::fs::OpenOptions::new().write(true).open(&lock_path).unwrap();
-        file.set_modified(old).unwrap();
-        assert!(LoginLock::acquire(&dir).is_ok(), "a lock older than the login session is a leftover");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -57,7 +57,7 @@ async fn pinned_qwen_vision_answers_an_image() {
         assert_eq!(engine.mode_label(), "server");
         assert!(engine.is_vision());
         let output = engine
-            .chat_completion(messages, 0.0, 32, None, None)
+            .chat_completion(None, messages, 0.0, 32, None, None)
             .await?;
         if output.content.trim().is_empty() || output.completion_tokens == 0 {
             return Err("Qwen returned no vision text".to_string());
